@@ -13,6 +13,11 @@ matplotlib.use("Agg")  # shrani grafe v PNG tudi, ko tece MuJoCo viewer
 import matplotlib.pyplot as plt
 import argparse                         # CLI preklop native/hybrid
 
+# F3 KALIBRACIJA FINAL
+# Konsolidirana verzija po validaciji: actuator indexing, primerljivi v_cmd/omega_cmd,
+# native PI velocity controller, friction/damping CLI, robusten COAST in 12-wheel logging.
+FINAL_VERSION = "F3_CALIBRACIJA_FINAL_2026-09-19"
+
 
 @dataclass
 class TerramechanicsParams:
@@ -459,20 +464,64 @@ class TankSimulator:
     # Barva trajektorije v obliki RGBA = rdeca, zelena, modra, prosojnost
     TRAJ_RGBA = np.array([0.0, 0.5, 1.0, 0.8], dtype=np.float32)
 
-    def __init__(self, xml_path: str, physics_mode: str = "hybrid"):
+    def __init__(
+        self,
+        xml_path: str,
+        physics_mode: str = "hybrid",
+        native_kp: float = 0.001,
+        native_ki: float = 0.005,
+        friction_profile: str | None = None,
+        wheel_damping: float | None = None,
+    ):
         physics_mode = str(physics_mode).strip().lower()
         if physics_mode not in ("native", "hybrid"):
             raise ValueError("physics_mode mora biti 'native' ali 'hybrid'.")
 
         self._physics_mode = physics_mode
 
-        # Koncna F2 nastavitev:
-        # - NATIVE: originalni MuJoCo friction/damping iz XML.
-        # - HYBRID: dokumentiran nizek MuJoCo friction profil + G4.
-        self._native_friction_profile = "xml"
-        self._wheel_damping_scale = 1.0
-        # Fizikalni nacin je del imena, da se native/hybrid rezultati ne prepisujejo.
-        self._experiment_name = f"{Path(xml_path).stem}_{self._physics_mode}"
+        # F3 / tocka 2: NATIVE ne uporablja vec neposrednega odprtozancnega
+        # motornega ukaza. Isti v_cmd / omega_cmd kot HYBRID se pretvorita v
+        # referencni hitrosti leve/desne strani in nato v referencne kotne
+        # hitrosti koles. Programsko PI krmiljenje sledi tem referencam.
+        self._native_speed_kp = float(native_kp)
+        self._native_speed_ki = float(native_ki)
+
+        # F3 / tocka 3: trenje in damping sta eksplicitna, ponovljiva parametra.
+        # Ce profil ni podan:
+        #   NATIVE -> XML (referencni cisti MuJoCo),
+        #   HYBRID -> LOW (G4 je glavni vir modeliranih uporov).
+        if friction_profile is None:
+            friction_profile = "low" if self._physics_mode == "hybrid" else "xml"
+        friction_profile = str(friction_profile).strip().lower()
+        if friction_profile not in ("xml", "low", "zero"):
+            raise ValueError("friction_profile mora biti 'xml', 'low' ali 'zero'.")
+        self._friction_profile = friction_profile
+
+        # Koncni privzeti profil je namenoma mode-dependent in eksplicitno izpisan:
+        #   NATIVE -> originalni XML damping (referencni cisti MuJoCo),
+        #   HYBRID -> damping 0.0 (kalibrirani G4 baseline; COAST ~ crr*g).
+        #
+        # Sprejmemo tudi string "xml" za eksplicitno uporabo XML dampinga v kateremkoli nacinu.
+        if wheel_damping is None or (isinstance(wheel_damping, str) and wheel_damping.strip().lower() == "auto"):
+            self._wheel_damping = 0.0 if self._physics_mode == "hybrid" else None
+        elif isinstance(wheel_damping, str) and wheel_damping.strip().lower() == "xml":
+            self._wheel_damping = None
+        else:
+            try:
+                wheel_damping_value = float(wheel_damping)
+            except (TypeError, ValueError) as exc:
+                raise ValueError("wheel_damping mora biti 'auto', 'xml' ali stevilo >= 0.0.") from exc
+            if wheel_damping_value < 0.0:
+                raise ValueError("wheel_damping mora biti >= 0.0.")
+            self._wheel_damping = wheel_damping_value
+
+        # V imenu rezultata shranimo tudi profil, da se sweepi ne prepisujejo.
+        damping_tag = "xml" if self._wheel_damping is None else f"{self._wheel_damping:g}"
+        damping_tag = damping_tag.replace(".", "p")
+        self._experiment_name = (
+            f"{Path(xml_path).stem}_{self._physics_mode}"
+            f"_fr-{self._friction_profile}_damp-{damping_tag}"
+        )
 
         # Nalozi MuJoCo model iz XML datoteke
         self.model = mujoco.MjModel.from_xml_path(str(xml_path))
@@ -634,6 +683,46 @@ class TankSimulator:
         self._drive_actuator_L_id = self._try_get_actuator_id("drive_L_force")
         self._drive_actuator_R_id = self._try_get_actuator_id("drive_R_force")
         self._scrub_actuator_id = self._try_get_actuator_id("scrub_yaw_torque")
+
+        # Native pogon: kolesne aktuatorje vedno naslavljamo po imenih, ne po
+        # zaporednih indeksih v data.ctrl. Tako sprememba vrstnega reda aktuatorjev
+        # v XML ne more pomotoma aktivirati SITE sil ali scrub yaw momenta.
+        self._native_left_actuator_ids = [
+            self._try_get_actuator_id(f"L{i}_motor") for i in range(1, 7)
+        ]
+        self._native_right_actuator_ids = [
+            self._try_get_actuator_id(f"D{i}_motor") for i in range(1, 7)
+        ]
+        missing_native = [
+            name
+            for name, aid in (
+                [(f"L{i}_motor", self._native_left_actuator_ids[i - 1]) for i in range(1, 7)]
+                + [(f"D{i}_motor", self._native_right_actuator_ids[i - 1]) for i in range(1, 7)]
+            )
+            if aid is None
+        ]
+        if missing_native:
+            raise RuntimeError(
+                "Manjkajo native kolesni aktuatorji v XML: " + ", ".join(missing_native)
+            )
+
+        # DOF naslovi kolesnih jointov so potrebni za povratno vezavo hitrosti.
+        self._native_left_dof_ids = [
+            int(self.model.jnt_dofadr[int(self.model.joint(f"j_L{i}").id)])
+            for i in range(1, 7)
+        ]
+        self._native_right_dof_ids = [
+            int(self.model.jnt_dofadr[int(self.model.joint(f"j_D{i}").id)])
+            for i in range(1, 7)
+        ]
+
+        # Polmer se prebere iz geometrije kolesa; za trenutni XML je 0.10 m.
+        self._wheel_radius_m = self._estimate_wheel_radius()
+
+        # En integralni clen za vsak od 12 kolesnih regulatorjev.
+        self._native_speed_integral = np.zeros(12, dtype=float)
+        self._native_last_controller = None
+
         self._site_actuator_drive = (
             self._drive_actuator_L_id is not None
             and self._drive_actuator_R_id is not None
@@ -644,11 +733,9 @@ class TankSimulator:
         else:
             print("OPOZORILO: SITE aktuatorji niso najdeni; uporabljam fallback mj_applyFT na sasijo.")
 
-        # --- ANALIZA EFEKTIVNEGA ZDRSA ---
-        # Zdrs tukaj ni dodan kot poseben MuJoCo element v XML,
-        # ampak ga uporabimo kot kinematični popravek ukazov pred mj_step.
-        # sigma_v zmanjša translacijski del diferencialnega pogona,
-        # sigma_omega pa rotacijski del diferencialnega pogona.
+        # --- ANALIZA G4 MODELNEGA ZDRSA ---
+        # sigma_v/sigma_omega tukaj pomenita MODELNI G4 zdrs, ki definira
+        # v_ref/omega_ref. To NI realizirani kontaktni zdrs in NI tracking deficit.
         self._slip_log = []
         self._slip_sample_counter = 0
         # Coast-down / body-state log: dejanska linearna in kotna hitrost sasije.
@@ -658,7 +745,8 @@ class TankSimulator:
         # --- SKUPNI SIGNALNI LOG ---
         # Profesorjeva zahteva: ukaz, referenca in dejansko stanje v istem CSV:
         # v_cmd, v_ref, v_body, omega_cmd, omega_ref, omega_body
-        # + modelni in dejansko realizirani zdrs.
+        # + modelni zdrs ter jasno poimenovan tracking deficit.
+        # FINAL dodatno belezi qvel vseh 12 koles in obodne hitrosti.
         self._signal_log = []
         self._signal_sample_counter = 0
 
@@ -707,16 +795,25 @@ class TankSimulator:
             except Exception:
                 pass
 
-        # HYBRID uporablja dokumentiran nizek MuJoCo friction profil, da se
-        # G4 upori in MuJoCo trenje ne stejejo dvakrat. NATIVE pusti friction iz XML.
+        # F3 / tocka 3: trenje in damping konfiguriramo neodvisno od physics nacina.
+        # Tako lahko isto matriko profilov ponovljivo izvajamo v NATIVE in HYBRID.
+        self._configure_contact_and_damping_profiles()
+
+        print(f"{FINAL_VERSION} | ACTIVE")
+        if self._physics_mode == "hybrid" and self._friction_profile == "low" and self._wheel_damping == 0.0:
+            print("F3 BASELINE = CALIBRATED HYBRID | friction=LOW (mu=0.01) | wheel_damping=0.0")
+        elif self._physics_mode == "native" and self._friction_profile == "xml" and self._wheel_damping is None:
+            print("F3 BASELINE = NATIVE REFERENCE | friction=XML | wheel_damping=XML")
+        else:
+            print("F3 PROFILE = CUSTOM/SWEEP | preveri izpis friction/damping parametrov.")
         if self._physics_mode == "hybrid":
-            self._configure_force_injection_contact_friction()
             print("PHYSICS MODE = HYBRID | MuJoCo kontakt + G4.")
         else:
-            self._configure_native_test_parameters()
+            print("PHYSICS MODE = NATIVE | samo MuJoCo, G4 izklopljen.")
             print(
-                "PHYSICS MODE = NATIVE | samo MuJoCo, G4 izklopljen | "
-                "friction in damping ostaneta originalna iz XML."
+                "NATIVE VELOCITY CTRL | "
+                f"R={self._wheel_radius_m:.3f} m | b={self._track_width_m:.3f} m | "
+                f"Kp={self._native_speed_kp:.6f} | Ki={self._native_speed_ki:.6f}"
             )
 
     def _load_material_map(self, path):
@@ -768,57 +865,70 @@ class TankSimulator:
                 pass
         return sorted(dof_ids)
 
-    def _configure_native_test_parameters(self):
+    def _configure_contact_and_damping_profiles(self):
         """
-        Koncna F2 nastavitev za NATIVE nacin.
+        F3 / tocka 3: ponovljiva nastavitev MuJoCo kontaktnega trenja in
+        kolesnega joint dampinga.
 
-        NATIVE uporablja izkljucno originalne MuJoCo nastavitve iz XML:
-          - geom_friction ostane iz XML,
-          - dof_damping ostane iz XML,
-          - G4 ni aktiven.
+        friction_profile:
+          xml  - povrne originalne geom_friction vrednosti iz XML,
+          low  - na teren + 12 koles nastavi nizek razvojni profil
+                 [0.01, 0.0, 0.0],
+          zero - na teren + 12 koles nastavi [0.0, 0.0, 0.0].
 
-        Funkcija eksplicitno povrne originalne vrednosti, da je obnasanje
-        dokumentirano in neodvisno od morebitne predhodne spremembe modela.
+        Pri trenutnem condim=3 je fizikalno aktiven predvsem prvi koeficient
+        (tangencialno/drsno trenje). Drugi in tretji koeficient sta pri tem
+        profilu namenoma 0, da se ne ustvarja dvoumnost glede G4 uporov.
+
+        wheel_damping:
+          None - originalna XML vrednost,
+          float - absolutna damping vrednost na kolesnih DOF-jih (npr. 0.05).
         """
-        if self._physics_mode != "native":
-            return
-
+        # Vedno zacnemo iz originalnih vrednosti, da zaporedni testi ne kopicijo sprememb.
         self.model.geom_friction[:, :] = self._original_geom_friction
         self.model.dof_damping[:] = self._original_dof_damping
 
-        print("NATIVE PARAMETRI | friction=XML | wheel damping=XML (scale=1.0)")
+        affected_geom_ids = set(int(g) for g in self._terrain_geom_ids)
+        affected_geom_ids.update(self._wheel_geom_ids())
 
-    def _configure_force_injection_contact_friction(self):
-        """
-        Zmanjsa MuJoCo tangencialno trenje na kolesih/terenu pri G4 force-injection.
+        if self._friction_profile == "low":
+            target = np.array([0.01, 0.0, 0.0], dtype=float)
+            for gid in affected_geom_ids:
+                self.model.geom_friction[int(gid), :3] = target
+        elif self._friction_profile == "zero":
+            target = np.array([0.0, 0.0, 0.0], dtype=float)
+            for gid in affected_geom_ids:
+                self.model.geom_friction[int(gid), :3] = target
+        # xml: originalne vrednosti so bile ze povrnjene zgoraj.
 
-        Razlog: FL/FR, rolling resistance in scrub torque so zdaj izracunani v
-        TerramechanicsCore. Ce MuJoCo hkrati uporablja veliko kontaktno trenje, dobimo
-        dvojno trenje: MuJoCo + G4. To je eden glavnih razlogov za trzanje ali
-        pocasno-hitro-pocasno obnasanje pri pivotu.
-        """
-        if not self._use_terramechanics_core:
-            return
+        wheel_dof_ids = self._wheel_dof_ids()
+        if self._wheel_damping is not None:
+            for did in wheel_dof_ids:
+                self.model.dof_damping[int(did)] = float(self._wheel_damping)
 
-        target_friction = np.array([0.22, 0.006, 0.0002], dtype=float)
-        geom_ids = set(int(g) for g in self._terrain_geom_ids)
+        # Diagnostika: izpis dejansko uporabljenih parametrov.
+        sample_friction = None
+        if affected_geom_ids:
+            gid0 = sorted(affected_geom_ids)[0]
+            sample_friction = self.model.geom_friction[int(gid0), :3].copy()
 
-        # Vsa kolesa/podporna telesa L1..L6 in D1..D6.
-        for body_name in self._wheel_names:
-            try:
-                bid = int(self.model.body(body_name).id)
-                adr = int(self.model.body_geomadr[bid])
-                num = int(self.model.body_geomnum[bid])
-                for gid in range(adr, adr + num):
-                    geom_ids.add(int(gid))
-            except Exception:
-                pass
+        if self._wheel_damping is None:
+            damping_label = "XML"
+        else:
+            damping_label = f"{self._wheel_damping:g}"
 
-        for gid in geom_ids:
-            try:
-                self.model.geom_friction[gid, :3] = target_friction
-            except Exception:
-                pass
+        print(
+            "F3 PARAMETRI | "
+            f"friction_profile={self._friction_profile.upper()} | "
+            f"wheel_damping={damping_label} | "
+            f"wheel_dofs={len(wheel_dof_ids)}"
+        )
+        if sample_friction is not None:
+            print(
+                "F3 FRICTION SAMPLE | "
+                f"[{sample_friction[0]:.6g}, {sample_friction[1]:.6g}, {sample_friction[2]:.6g}]"
+            )
+
 
 
     def _try_get_site_id(self, site_name: str):
@@ -872,6 +982,24 @@ class TankSimulator:
             pass
 
         return 1.00
+
+    def _estimate_wheel_radius(self) -> float:
+        """
+        Oceni polmer kolesa iz prve geometrije telesa L1.
+        Za cylinder geom je geom_size[..., 0] polmer.
+        """
+        for body_name in ("L1", "D1"):
+            try:
+                bid = int(self.model.body(body_name).id)
+                adr = int(self.model.body_geomadr[bid])
+                num = int(self.model.body_geomnum[bid])
+                if num > 0:
+                    radius = float(self.model.geom_size[adr][0])
+                    if radius > 1e-6:
+                        return radius
+            except Exception:
+                pass
+        return 0.10
 
     def _body_frame_axes_locked(self):
         """
@@ -1206,7 +1334,7 @@ class TankSimulator:
 
     def _sample_slip_locked(self, mode: str, mat_name: str, mu: float, lam: float,
                             drive_info: dict):
-        """Shrani efektivni zdrs skozi cas."""
+        """Shrani G4 modelni zdrs skozi cas (ne realiziranega kontaktnega zdrsa)."""
         if mode is None or drive_info is None:
             return
 
@@ -1220,20 +1348,20 @@ class TankSimulator:
             "sim_time": float(self.data.time),
             "mode": str(mode),
             "physics_mode": str(self._physics_mode),
-            "native_friction_profile": str(self._native_friction_profile),
-            "wheel_damping_scale": float(self._wheel_damping_scale),
+            "friction_profile": str(self._friction_profile),
+            "wheel_damping": ("xml" if self._wheel_damping is None else float(self._wheel_damping)),
             "x": float(pos[0]),
             "y": float(pos[1]),
             "z": float(pos[2]),
             "material": str(mat_name),
             "mu": float(mu),
             "lambda": float(lam),
-            "sigma_v_eff": float(drive_info["sigma_v_eff"]),
-            "sigma_omega_eff": float(drive_info["sigma_omega_eff"]),
-            "v_cmd_ideal": float(drive_info["v_cmd_ideal"]),
-            "omega_cmd_ideal": float(drive_info["omega_cmd_ideal"]),
-            "v_cmd_eff": float(drive_info["v_cmd_eff"]),
-            "omega_cmd_eff": float(drive_info["omega_cmd_eff"]),
+            "sigma_v_model": float(drive_info["sigma_v_eff"]),
+            "sigma_omega_model": float(drive_info["sigma_omega_eff"]),
+            "v_cmd_raw_model_units": float(drive_info["v_cmd_ideal"]),
+            "omega_cmd_raw_model_units": float(drive_info["omega_cmd_ideal"]),
+            "v_ref_model_units": float(drive_info["v_cmd_eff"]),
+            "omega_ref_model_units": float(drive_info["omega_cmd_eff"]),
             "left_cmd_eff": float(drive_info["left_eff"]),
             "right_cmd_eff": float(drive_info["right_eff"]),
             "drive_gain_mu": float(drive_info["drive_gain_mu"]),
@@ -1270,8 +1398,8 @@ class TankSimulator:
             "sim_time": float(self.data.time),
             "mode": str(mode),
             "physics_mode": str(self._physics_mode),
-            "native_friction_profile": str(self._native_friction_profile),
-            "wheel_damping_scale": float(self._wheel_damping_scale),
+            "friction_profile": str(self._friction_profile),
+            "wheel_damping": ("xml" if self._wheel_damping is None else float(self._wheel_damping)),
             "x": float(pos[0]),
             "y": float(pos[1]),
             "z": float(pos[2]),
@@ -1284,25 +1412,83 @@ class TankSimulator:
                 else float(self._coast_start_time_s)
             ),
         }
+        self._append_wheel_kinematics_to_row_locked(
+            row,
+            float(state["v_forward"]),
+            float(state["omega_body"]),
+        )
+
         with self._lock:
             self._body_state_log.append(row)
 
     @staticmethod
-    def _realized_slip(command_value: float, body_value: float, eps: float = 0.05):
+    def _tracking_deficit(command_value: float, body_value: float, eps: float = 0.05):
         """
-        Dejanski realizirani zdrs iz ukaza in dejanskega stanja.
+        Diagnostična napaka sledenja celotnega dinamičnega sistema.
 
-        sigma_real = 1 - body / command
+        tracking_deficit = 1 - body / command
 
-        Pri |command| < eps rezultat ni fizikalno uporaben zaradi deljenja z
-        zelo majhno vrednostjo, zato vrnemo NaN. To je posebej pomembno pri
-        vožnji naravnost za omega_cmd=0 in v COAST načinu.
+        To NI mera pravega kontaktnega zdrsa. Vsebuje tudi prehodni odziv,
+        kontaktne in pasivne upore, omejitve pogona/regulatorja ter vpliv terena.
+        Pri |command| < eps vrnemo NaN, ker razmerje ni smiselno.
         """
         command_value = float(command_value)
         body_value = float(body_value)
         if abs(command_value) < float(eps):
             return float("nan")
         return float(1.0 - body_value / command_value)
+
+    def _wheel_kinematics_locked(self):
+        """
+        Vrne qvel vseh 12 koles ter obodne hitrosti v smeri lokalne +X osi.
+
+        V trenutnem XML imajo vsi j_L1..j_L6 in j_D1..j_D6 os (0, 1, 0),
+        zato je pri pozitivnem qvel tudi no-slip translacijska smer naprej (+X).
+        Podatki so namenoma surovi/kinematični: sami po sebi se ne označujejo
+        kot pravi kontaktni zdrs. Omogočajo pa njegovo kasnejšo oceno.
+        """
+        left_omega = np.array([float(self._qvel[d]) for d in self._native_left_dof_ids], dtype=float)
+        right_omega = np.array([float(self._qvel[d]) for d in self._native_right_dof_ids], dtype=float)
+        left_surface = left_omega * float(self._wheel_radius_m)
+        right_surface = right_omega * float(self._wheel_radius_m)
+        return {
+            "left_omega_radps": left_omega,
+            "right_omega_radps": right_omega,
+            "left_surface_mps": left_surface,
+            "right_surface_mps": right_surface,
+            "left_omega_mean_radps": float(np.mean(left_omega)),
+            "right_omega_mean_radps": float(np.mean(right_omega)),
+            "left_surface_mean_mps": float(np.mean(left_surface)),
+            "right_surface_mean_mps": float(np.mean(right_surface)),
+        }
+
+    def _append_wheel_kinematics_to_row_locked(self, row: dict, v_body: float, omega_body: float):
+        """Doda FINAL kinematične signale v poljuben CSV row."""
+        kin = self._wheel_kinematics_locked()
+
+        # Lokalna vzdolžna hitrost središča šasije in obeh strani vozila.
+        # Za točko na lokalnem y velja v_x(point)=v_x(COM)-omega_z*y.
+        half_track = 0.5 * float(self._track_width_m)
+        v_left_local = float(v_body - omega_body * half_track)
+        v_right_local = float(v_body + omega_body * half_track)
+
+        row["v_body_local_longitudinal_mps"] = float(v_body)
+        row["v_body_left_track_local_mps"] = v_left_local
+        row["v_body_right_track_local_mps"] = v_right_local
+        row["wheel_radius_m"] = float(self._wheel_radius_m)
+        row["wheel_omega_left_mean_radps"] = kin["left_omega_mean_radps"]
+        row["wheel_omega_right_mean_radps"] = kin["right_omega_mean_radps"]
+        row["wheel_circumferential_speed_left_mean_mps"] = kin["left_surface_mean_mps"]
+        row["wheel_circumferential_speed_right_mean_mps"] = kin["right_surface_mean_mps"]
+
+        for i in range(6):
+            n = i + 1
+            row[f"qvel_j_L{n}_radps"] = float(kin["left_omega_radps"][i])
+            row[f"qvel_j_D{n}_radps"] = float(kin["right_omega_radps"][i])
+            row[f"wheel_circumferential_speed_L{n}_mps"] = float(kin["left_surface_mps"][i])
+            row[f"wheel_circumferential_speed_D{n}_mps"] = float(kin["right_surface_mps"][i])
+
+        return row
 
     def _sample_signals_locked(
         self,
@@ -1327,11 +1513,13 @@ class TankSimulator:
           v_ref = v_cmd, omega_ref = omega_cmd
           sigma_model = NaN
 
-        Dejanski realizirani zdrs:
-          sigma_v_real     = 1 - v_body / v_cmd
-          sigma_omega_real = 1 - omega_body / omega_cmd
+        Diagnostični tracking deficit (NI kontaktni zdrs):
+          velocity_tracking_deficit = 1 - v_body / v_cmd
+          angular_tracking_deficit  = 1 - omega_body / omega_cmd
 
-        Kjer je ukaz približno 0, je sigma_real = NaN.
+        Kjer je ukaz približno 0, je tracking deficit = NaN.
+        FINAL poleg tega beleži qvel vseh 12 koles, njihove obodne hitrosti
+        ter lokalno vzdolžno hitrost šasije/leve/desne strani.
         """
         if mode is None:
             return
@@ -1373,8 +1561,10 @@ class TankSimulator:
             sigma_v_model = float("nan")
             sigma_omega_model = float("nan")
 
-        sigma_v_real = self._realized_slip(v_cmd, v_body)
-        sigma_omega_real = self._realized_slip(omega_cmd, omega_body)
+        velocity_tracking_deficit = self._tracking_deficit(v_cmd, v_body)
+        angular_tracking_deficit = self._tracking_deficit(omega_cmd, omega_body)
+        velocity_reference_error_mps = float(v_ref - v_body)
+        angular_reference_error_radps = float(omega_ref - omega_body)
 
         pos = self.data.body("sasija").xpos
         row = {
@@ -1383,8 +1573,8 @@ class TankSimulator:
             "mode": str(mode),
             "physics_mode": str(self._physics_mode),
             "world": str(self._experiment_name),
-            "native_friction_profile": str(self._native_friction_profile),
-            "wheel_damping_scale": float(self._wheel_damping_scale),
+            "friction_profile": str(self._friction_profile),
+            "wheel_damping": ("xml" if self._wheel_damping is None else float(self._wheel_damping)),
             "timestep_s": float(self.model.opt.timestep),
             "integrator": int(self.model.opt.integrator),
             "x": float(pos[0]),
@@ -1404,8 +1594,10 @@ class TankSimulator:
 
             "sigma_v_model": float(sigma_v_model),
             "sigma_omega_model": float(sigma_omega_model),
-            "sigma_v_real": float(sigma_v_real),
-            "sigma_omega_real": float(sigma_omega_real),
+            "velocity_tracking_deficit": float(velocity_tracking_deficit),
+            "angular_tracking_deficit": float(angular_tracking_deficit),
+            "velocity_reference_error_mps": float(velocity_reference_error_mps),
+            "angular_reference_error_radps": float(angular_reference_error_radps),
 
             "left_cmd_raw": float(left_cmd),
             "right_cmd_raw": float(right_cmd),
@@ -1431,6 +1623,8 @@ class TankSimulator:
                 "Frr_right_N": float("nan"),
                 "Mscrub_Nm": float("nan"),
             })
+
+        self._append_wheel_kinematics_to_row_locked(row, v_body, omega_body)
 
         with self._lock:
             self._signal_log.append(row)
@@ -1722,8 +1916,8 @@ class TankSimulator:
             "sim_time": float(self.data.time),
             "mode": str(mode),
             "physics_mode": str(self._physics_mode),
-            "native_friction_profile": str(self._native_friction_profile),
-            "wheel_damping_scale": float(self._wheel_damping_scale),
+            "friction_profile": str(self._friction_profile),
+            "wheel_damping": ("xml" if self._wheel_damping is None else float(self._wheel_damping)),
             "x": float(pos[0]),
             "y": float(pos[1]),
             "z": float(pos[2]),
@@ -1866,8 +2060,8 @@ class TankSimulator:
             "sim_time": float(self.data.time),
             "mode": str(mode),
             "physics_mode": str(self._physics_mode),
-            "native_friction_profile": str(self._native_friction_profile),
-            "wheel_damping_scale": float(self._wheel_damping_scale),
+            "friction_profile": str(self._friction_profile),
+            "wheel_damping": ("xml" if self._wheel_damping is None else float(self._wheel_damping)),
             "x": float(pos[0]),
             "y": float(pos[1]),
             "z": float(pos[2]),
@@ -1935,8 +2129,8 @@ class TankSimulator:
                 writer.writeheader()
                 writer.writerows(point_rows)
 
-        # 3) CSV z efektivnim zdrsom
-        slip_csv_path = out_dir / f"{prefix}_efektivni_zdrs.csv"
+        # 3) CSV z G4 modelnim zdrsom (ne realizirani kontaktni zdrs)
+        slip_csv_path = out_dir / f"{prefix}_G4_MODEL_SLIP.csv"
         if slip_rows:
             slip_fieldnames = list(slip_rows[0].keys())
             with slip_csv_path.open("w", newline="", encoding="utf-8") as f:
@@ -1996,11 +2190,11 @@ class TankSimulator:
             plt.savefig(png_body_w, dpi=200)
             plt.close()
 
-        # 4a) SKUPNI SIGNALNI CSV: cmd / ref / body / realized slip
-        signals_csv_path = out_dir / f"{prefix}_SIGNALS_REAL_SLIP.csv"
+        # 4a) SKUPNI SIGNALNI CSV: cmd / ref / body / tracking deficit / wheel kinematics
+        signals_csv_path = out_dir / f"{prefix}_SIGNALS_TRACKING_WHEELS.csv"
         png_v_compare = None
         png_omega_compare = None
-        png_real_slip = None
+        png_tracking = None
 
         if signal_rows:
             signal_fieldnames = list(signal_rows[0].keys())
@@ -2018,8 +2212,8 @@ class TankSimulator:
             om_ref_arr = np.array([r["omega_ref_radps"] for r in signal_rows], dtype=float)
             om_body_arr = np.array([r["omega_body_radps"] for r in signal_rows], dtype=float)
 
-            sv_real = np.array([r["sigma_v_real"] for r in signal_rows], dtype=float)
-            so_real = np.array([r["sigma_omega_real"] for r in signal_rows], dtype=float)
+            v_track_def = np.array([r["velocity_tracking_deficit"] for r in signal_rows], dtype=float)
+            w_track_def = np.array([r["angular_tracking_deficit"] for r in signal_rows], dtype=float)
             sv_model = np.array([r["sigma_v_model"] for r in signal_rows], dtype=float)
             so_model = np.array([r["sigma_omega_model"] for r in signal_rows], dtype=float)
 
@@ -2055,25 +2249,25 @@ class TankSimulator:
             plt.savefig(png_omega_compare, dpi=200)
             plt.close()
 
-            png_real_slip = out_dir / f"{prefix}_modelni_in_realizirani_zdrs.png"
+            png_tracking = out_dir / f"{prefix}_modelni_zdrs_in_tracking_deficit.png"
             plt.figure(figsize=(10, 5))
             if np.any(np.isfinite(sv_model)):
                 plt.plot(st, sv_model, label="sigma_v_model")
             if np.any(np.isfinite(so_model)):
                 plt.plot(st, so_model, label="sigma_omega_model")
-            if np.any(np.isfinite(sv_real)):
-                plt.plot(st, sv_real, label="sigma_v_real")
-            if np.any(np.isfinite(so_real)):
-                plt.plot(st, so_real, label="sigma_omega_real")
+            if np.any(np.isfinite(v_track_def)):
+                plt.plot(st, v_track_def, label="velocity_tracking_deficit")
+            if np.any(np.isfinite(w_track_def)):
+                plt.plot(st, w_track_def, label="angular_tracking_deficit")
             if coast_start_time_s is not None:
                 plt.axvline(float(coast_start_time_s), linestyle="--", linewidth=1.5, label="COAST")
             plt.xlabel("cas voznje [s]")
-            plt.ylabel("zdrs [-]")
-            plt.title("Modelni in dejansko realizirani zdrs")
+            plt.ylabel("brezdimenzijska metrika [-]")
+            plt.title("Modelni zdrs in diagnostični tracking deficit")
             plt.grid(True)
             plt.legend()
             plt.tight_layout()
-            plt.savefig(png_real_slip, dpi=200)
+            plt.savefig(png_tracking, dpi=200)
             plt.close()
 
         # 4b) Diagnostika poti terramehanske sile med COAST.
@@ -2226,41 +2420,41 @@ class TankSimulator:
             plt.savefig(png_contact_heatmap, dpi=200)
             plt.close()
 
-        # 10) Efektivni zdrs sigma_v in sigma_omega skozi cas
+        # 10) G4 modelni zdrs sigma_v in sigma_omega skozi cas
         png_slip = None
         png_slip_commands = None
         if slip_rows:
             ts = np.array([r["t"] for r in slip_rows], dtype=float)
-            sv = np.array([r["sigma_v_eff"] for r in slip_rows], dtype=float)
-            sw = np.array([r["sigma_omega_eff"] for r in slip_rows], dtype=float)
-            vv_ideal = np.array([r["v_cmd_ideal"] for r in slip_rows], dtype=float)
-            ww_ideal = np.array([r["omega_cmd_ideal"] for r in slip_rows], dtype=float)
-            vv_eff = np.array([r["v_cmd_eff"] for r in slip_rows], dtype=float)
-            ww_eff = np.array([r["omega_cmd_eff"] for r in slip_rows], dtype=float)
+            sv = np.array([r["sigma_v_model"] for r in slip_rows], dtype=float)
+            sw = np.array([r["sigma_omega_model"] for r in slip_rows], dtype=float)
+            vv_ideal = np.array([r["v_cmd_raw_model_units"] for r in slip_rows], dtype=float)
+            ww_ideal = np.array([r["omega_cmd_raw_model_units"] for r in slip_rows], dtype=float)
+            vv_eff = np.array([r["v_ref_model_units"] for r in slip_rows], dtype=float)
+            ww_eff = np.array([r["omega_ref_model_units"] for r in slip_rows], dtype=float)
 
-            png_slip = out_dir / f"{prefix}_efektivni_zdrs_sigma.png"
+            png_slip = out_dir / f"{prefix}_G4_model_slip_sigma.png"
             plt.figure(figsize=(10, 4))
-            plt.plot(ts, sv, label="sigma_v - vzdolzni/translacijski zdrs")
-            plt.plot(ts, sw, label="sigma_omega - kotni/rotacijski zdrs")
+            plt.plot(ts, sv, label="sigma_v_model - vzdolzni G4 modelni zdrs")
+            plt.plot(ts, sw, label="sigma_omega_model - kotni G4 modelni zdrs")
             plt.ylim(-0.02, 1.02)
             plt.xlabel("cas voznje [s]")
-            plt.ylabel("efektivni zdrs [-]")
-            plt.title("Efektivni zdrs skozi cas")
+            plt.ylabel("G4 modelni zdrs [-]")
+            plt.title("G4 modelni zdrs skozi cas (ni realizirani kontaktni zdrs)")
             plt.grid(True)
             plt.legend()
             plt.tight_layout()
             plt.savefig(png_slip, dpi=200)
             plt.close()
 
-            png_slip_commands = out_dir / f"{prefix}_idealni_in_efektivni_ukazi.png"
+            png_slip_commands = out_dir / f"{prefix}_G4_cmd_in_model_ref.png"
             plt.figure(figsize=(10, 5))
-            plt.plot(ts, vv_ideal, label="v_ideal ukaz")
-            plt.plot(ts, vv_eff, label="v_eff ukaz")
-            plt.plot(ts, ww_ideal, label="omega_ideal ukaz")
-            plt.plot(ts, ww_eff, label="omega_eff ukaz")
+            plt.plot(ts, vv_ideal, label="v_cmd (model units)")
+            plt.plot(ts, vv_eff, label="v_ref po G4 modelu")
+            plt.plot(ts, ww_ideal, label="omega_cmd (model units)")
+            plt.plot(ts, ww_eff, label="omega_ref po G4 modelu")
             plt.xlabel("cas voznje [s]")
             plt.ylabel("normaliziran ukaz [-]")
-            plt.title("Idealni in efektivni del ukaza po upostevanju zdrsa")
+            plt.title("G4 ukaz in referenca po modelnem zdrsu")
             plt.grid(True)
             plt.legend()
             plt.tight_layout()
@@ -2333,10 +2527,10 @@ class TankSimulator:
         if slip_rows:
             print(f"  CSV zdrs: {slip_csv_path}")
         if signal_rows:
-            print(f"  CSV SIGNALI + realni zdrs: {signals_csv_path}")
+            print(f"  CSV SIGNALI + tracking + qvel koles: {signals_csv_path}")
             print(f"  Graf v_cmd/v_ref/v_body: {png_v_compare}")
             print(f"  Graf omega_cmd/omega_ref/omega_body: {png_omega_compare}")
-            print(f"  Graf modelni/realizirani zdrs: {png_real_slip}")
+            print(f"  Graf modelni zdrs/tracking deficit: {png_tracking}")
         if coast_diag_rows:
             print(f"  CSV COAST diagnostika: {coast_diag_csv_path}")
         if energy_rows:
@@ -2382,7 +2576,7 @@ class TankSimulator:
             "signals_csv": str(signals_csv_path) if signal_rows else None,
             "v_cmd_ref_body_png": str(png_v_compare) if png_v_compare is not None else None,
             "omega_cmd_ref_body_png": str(png_omega_compare) if png_omega_compare is not None else None,
-            "real_slip_png": str(png_real_slip) if png_real_slip is not None else None,
+            "tracking_png": str(png_tracking) if png_tracking is not None else None,
             "coast_diag_csv": str(coast_diag_csv_path) if coast_diag_rows else None,
             "energy_csv": str(energy_csv_path) if energy_rows else None,
             "drive_power_png": str(png_drive_power) if png_drive_power is not None else None,
@@ -2498,17 +2692,110 @@ class TankSimulator:
             self._add_capsule_locked(p1, p2)
 
     def _set_drive_locked(self, left: float, right: float):
-        """Nastavi native MuJoCo ukaz 6 levim in 6 desnim kolesnim aktuatorjem."""
-        # Najprej nicelni vsi aktuatorji, tudi G4 SITE aktuatorji.
+        """
+        Nizkonivojski zapis ctrl samo v kolesne aktuatorje.
+
+        V F3/tocka 2 te funkcije ne klicemo vec neposredno iz nacina voznje;
+        uporablja jo velocity regulator. SITE aktuatorji so vedno 0.0.
+        """
+        self._ctrl[:] = 0.0
+        for actuator_id in self._native_left_actuator_ids:
+            self._ctrl[actuator_id] = float(left)
+        for actuator_id in self._native_right_actuator_ids:
+            self._ctrl[actuator_id] = float(right)
+
+    def _reset_native_velocity_controller_locked(self):
+        """Ponastavi integralne clene native regulatorja hitrosti."""
+        self._native_speed_integral[:] = 0.0
+        self._native_last_controller = None
+
+    def _native_velocity_control_locked(self, v_cmd: float, omega_cmd: float, dt: float):
+        """
+        Programsko krmiljenje hitrosti koles za NATIVE nacin.
+
+        Oba fizikalna nacina sedaj dobita isto kinematicno referenco:
+            v_left_ref  = v_cmd - omega_cmd * b/2
+            v_right_ref = v_cmd + omega_cmd * b/2
+
+        Nato: omega_wheel_ref = v_track_ref / R.
+
+        XML motorji ostanejo torque motorji. Za vsako kolo uporabimo PI povratno
+        vezavo po qvel, poleg tega pa feed-forward kompenzacijo znanega joint
+        dampinga. Ctrl se vedno omeji z dejanskim actuator ctrlrange iz XML.
+        """
+        b = max(0.05, float(self._track_width_m))
+        R = max(1e-6, float(self._wheel_radius_m))
+
+        v_left_ref = float(v_cmd) - 0.5 * b * float(omega_cmd)
+        v_right_ref = float(v_cmd) + 0.5 * b * float(omega_cmd)
+        omega_left_ref = v_left_ref / R
+        omega_right_ref = v_right_ref / R
+
+        refs = [omega_left_ref] * 6 + [omega_right_ref] * 6
+        actuator_ids = self._native_left_actuator_ids + self._native_right_actuator_ids
+        dof_ids = self._native_left_dof_ids + self._native_right_dof_ids
+
+        # SITE aktuatorji in vsi drugi ctrl vhodi so eksplicitno nic.
         self._ctrl[:] = 0.0
 
-        # Prvih 6 = leva stran, naslednjih 6 = desna stran.
-        n_left = min(6, self.model.nu)
-        n_right_end = min(12, self.model.nu)
-        if n_left > 0:
-            self._ctrl[:n_left] = float(left)
-        if n_right_end > 6:
-            self._ctrl[6:n_right_end] = float(right)
+        measured = []
+        ctrl_values = []
+        errors = []
+
+        for k, (aid, did, omega_ref) in enumerate(zip(actuator_ids, dof_ids, refs)):
+            omega_meas = float(self._qvel[did])
+            err = float(omega_ref - omega_meas)
+
+            # Feed-forward za znani viscous joint damping: tau_d = d * omega.
+            gear = float(self.model.actuator_gear[aid][0])
+            if abs(gear) < 1e-9:
+                gear = 1.0
+            damping = float(self.model.dof_damping[did])
+            ctrl_ff = damping * float(omega_ref) / gear
+
+            integral_candidate = float(self._native_speed_integral[k] + err * dt)
+            ctrl_unsat = (
+                ctrl_ff
+                + self._native_speed_kp * err
+                + self._native_speed_ki * integral_candidate
+            )
+
+            if bool(self.model.actuator_ctrllimited[aid]):
+                lo = float(self.model.actuator_ctrlrange[aid][0])
+                hi = float(self.model.actuator_ctrlrange[aid][1])
+            else:
+                lo, hi = -np.inf, np.inf
+
+            ctrl_sat = float(np.clip(ctrl_unsat, lo, hi))
+
+            # Preprost anti-windup: integral sprejmemo, razen ce je izhod
+            # saturiran in trenutna napaka bi saturacijo se povecevala.
+            saturated_high = ctrl_unsat > hi and err > 0.0
+            saturated_low = ctrl_unsat < lo and err < 0.0
+            if not (saturated_high or saturated_low):
+                self._native_speed_integral[k] = integral_candidate
+
+            self._ctrl[aid] = ctrl_sat
+            measured.append(omega_meas)
+            ctrl_values.append(ctrl_sat)
+            errors.append(err)
+
+        info = {
+            "v_cmd": float(v_cmd),
+            "omega_cmd": float(omega_cmd),
+            "v_left_ref_mps": float(v_left_ref),
+            "v_right_ref_mps": float(v_right_ref),
+            "omega_left_ref_radps": float(omega_left_ref),
+            "omega_right_ref_radps": float(omega_right_ref),
+            "omega_left_meas_mean_radps": float(np.mean(measured[:6])),
+            "omega_right_meas_mean_radps": float(np.mean(measured[6:])),
+            "ctrl_left_mean": float(np.mean(ctrl_values[:6])),
+            "ctrl_right_mean": float(np.mean(ctrl_values[6:])),
+            "error_left_mean_radps": float(np.mean(errors[:6])),
+            "error_right_mean_radps": float(np.mean(errors[6:])),
+        }
+        self._native_last_controller = info
+        return info
 
     def _start_drive(self, mode: str):
         """Inicializira novo voznjo po kratkem umirjanju kontaktov."""
@@ -2540,6 +2827,9 @@ class TankSimulator:
 
             # Shranimo zacetno orientacijo vozila
             start_yaw = self._quat_to_yaw(self._qpos[self._root_qposadr + 3:self._root_qposadr + 7])
+
+            # Nova voznja zacne z nicelnim integralom regulatorja.
+            self._reset_native_velocity_controller_locked()
 
             # Ce viewer obstaja, pobrisemo staro trajektorijo
             if self._viewer is not None:
@@ -2613,6 +2903,7 @@ class TankSimulator:
             # TerramechanicsCore ponovno aplicira samo pasivna F_rr in M_scrub.
             self._ctrl[:] = 0.0
             self._qfrc_applied[:] = 0.0
+            self._reset_native_velocity_controller_locked()
 
         with self._lock:
             if self._coast_start_time_s is None:
@@ -2639,6 +2930,7 @@ class TankSimulator:
             # Vsem motorjem nastavimo nicelni ukaz in pocistimo G4 zunanje sile
             self._ctrl[:] = 0.0
             self._qfrc_applied[:] = 0.0
+            self._reset_native_velocity_controller_locked()
 
         # Izracunamo statistiko voznje
         stats = self._compute_stats()
@@ -2701,6 +2993,7 @@ class TankSimulator:
 
             # Pocistimo tudi zunanje G4 sile.
             self._qfrc_applied[:] = 0.0
+            self._reset_native_velocity_controller_locked()
 
             # Izvede forward izracun, da se stanja in polozaji pravilno osvezijo
             mujoco.mj_forward(self.model, self.data)
@@ -2739,8 +3032,15 @@ class TankSimulator:
                 # Koliko simulacijskega casa je minilo od zacetka voznje
                 elapsed = self.data.time - drive_start_t if mode is not None else 0.0
 
-                # Samodejni stop po pretecenem trajanju voznje
-                if mode is not None and elapsed > self._drive_duration:
+                # Samodejni stop po pretecenem trajanju velja samo za aktivne
+                # vozne nacine. COAST mora teci do naravne ustavitve oziroma do
+                # varnostne meje, sicer bi se G4 F_rr po _drive_duration izklopil
+                # in bi pri zelo nizkem/zero MuJoCo trenju vozilo drselo naprej.
+                if (
+                    mode is not None
+                    and mode != self.MODE_COAST
+                    and elapsed > self._drive_duration
+                ):
                     should_stop = True
                     mode = self.MODE_NONE
 
@@ -2881,9 +3181,10 @@ class TankSimulator:
 
                 else:
                     # ============================================================
-                    # NATIVE: cisti MuJoCo.
+                    # NATIVE: cisti MuJoCo + programski regulator hitrosti koles.
                     # G4 step() se ne klice in G4 sile niso aplicirane.
-                    # Isti GUI left/right ukazi gredo v 12 kolesnih aktuatorjev.
+                    # Isti v_cmd/omega_cmd kot HYBRID se pretvorita v referencne
+                    # hitrosti leve/desne strani in nato v omega_ref posameznih koles.
                     # ============================================================
                     self._qfrc_applied[:] = 0.0
                     self._last_terramech = None
@@ -2893,7 +3194,12 @@ class TankSimulator:
                     if mode == self.MODE_COAST:
                         self._ctrl[:] = 0.0
                     elif mode is not None:
-                        self._set_drive_locked(left_cmd, right_cmd)
+                        # F3/tocka 2: isti v_cmd/omega_cmd kot v HYBRID.
+                        # Ne posiljamo vec left_cmd/right_cmd neposredno v motor ctrl.
+                        cmd_vel = self._left_right_command_to_cmd_vel(left_cmd, right_cmd)
+                        self._native_velocity_control_locked(
+                            cmd_vel["v_cmd"], cmd_vel["omega_cmd"], dt
+                        )
                     else:
                         self._ctrl[:] = 0.0
 
@@ -2921,6 +3227,15 @@ class TankSimulator:
                             f"sigma_omega={drive_info['sigma_omega_eff']:.2f}, "
                             f"scale={traction_scale:.2f}"
                         )
+                    elif self._physics_mode == "native" and self._native_last_controller is not None:
+                        nc = self._native_last_controller
+                        print(
+                            "NATIVE CTRL | "
+                            f"v_cmd={nc['v_cmd']:.2f} m/s, omega_cmd={nc['omega_cmd']:.2f} rad/s | "
+                            f"wL ref/meas={nc['omega_left_ref_radps']:.1f}/{nc['omega_left_meas_mean_radps']:.1f} | "
+                            f"wR ref/meas={nc['omega_right_ref_radps']:.1f}/{nc['omega_right_meas_mean_radps']:.1f} | "
+                            f"ctrl L/R={nc['ctrl_left_mean']:.3f}/{nc['ctrl_right_mean']:.3f}"
+                        )
 
                 # Izvedemo en fizikalni korak simulacije
                 mujoco.mj_step(self.model, self.data)
@@ -2940,10 +3255,21 @@ class TankSimulator:
                 self._sample_coast_diagnostics_locked(mode, mat_name, mu, lam)
                 self._sample_energy_locked(mode, mat_name, drive_info, dt)
 
-                # Ce gre tank predalec ali pade prenizko, naredimo reset
+                # Ce gre tank predalec ali pade prenizko:
+                # - med COAST testom NE pobrisemo meritev z resetom, ampak voznjo
+                #   zakljucimo in shranimo vse do tedaj zbrane CSV/grafe;
+                # - v ostalih nacinih ohranimo prejsnje vedenje in naredimo reset.
                 if x < -30 or x > 30 or y < -30 or y > 30 or z < -0.2:
-                    print("Reset: izven dovoljenega obmocja")
-                    should_reset = True
+                    coast_has_started = (self._coast_start_time_s is not None)
+                    if (mode == self.MODE_COAST or coast_has_started) and z >= -0.2:
+                        print(
+                            "COAST: dosezena meja dovoljenega obmocja; "
+                            "test zakljucujem in shranjujem meritve pred resetom."
+                        )
+                        should_stop = True
+                    else:
+                        print("Reset: izven dovoljenega obmocja")
+                        should_reset = True
 
                 if not should_reset:
                     # Izracunamo nov yaw
@@ -2959,8 +3285,12 @@ class TankSimulator:
                         # Pristejemo skupni zasuk
                         self._total_rot_rad += dyaw
 
-                        # Posodobimo mode v skupnem stanju
-                        self._mode = mode
+                        # POMEMBNO: self._mode tukaj NE prepisujemo z lokalnim `mode`.
+                        # `mode` je snapshot z zacetka iteracije fizikalne zanke. Ce uporabnik
+                        # medtem pritisne COAST, _start_coast() nastavi self._mode=MODE_COAST.
+                        # Stara vrstica `self._mode = mode` je lahko ta novi COAST takoj
+                        # prepisala nazaj na STRAIGHT/PIVOT (race condition), zato se je
+                        # vozilo pozneje ob meji resetiralo in COAST log se je izgubil.
 
                         # Ce aktivno vozimo, dodajamo tocke trajektorije
                         if mode is not None:
@@ -3504,16 +3834,46 @@ class TankSimulator:
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(
-        description="Koncna F2 MuJoCo simulacija gosenicarja: native ali hybrid fizika."
+        description="F3 FINAL kalibracija MuJoCo gosenicarja: native/hybrid + ponovljivi friction/damping profili + wheel logging."
     )
     parser.add_argument(
         "--physics",
         choices=("native", "hybrid"),
         default="hybrid",
         help=(
-            "native = cisti MuJoCo z originalnim XML friction/damping; "
-            "hybrid = MuJoCo kontakt + G4 terramechanics/slip "
-            "z dokumentiranim nizkim kontaktnim friction profilom."
+            "native = cisti MuJoCo z velocity regulatorjem koles; "
+            "hybrid = MuJoCo kontakt + G4 terramechanics/slip."
+        ),
+    )
+    parser.add_argument(
+        "--native-kp",
+        type=float,
+        default=0.001,
+        help="P ojacanje native regulatorja hitrosti koles [ctrl/(rad/s)].",
+    )
+    parser.add_argument(
+        "--native-ki",
+        type=float,
+        default=0.005,
+        help="I ojacanje native regulatorja hitrosti koles [ctrl/rad].",
+    )
+    parser.add_argument(
+        "--friction-profile",
+        choices=("xml", "low", "zero"),
+        default=None,
+        help=(
+            "MuJoCo kontaktno trenje: xml=original iz XML; "
+            "low=nizek kalibrirani razvojni profil (mu=0.01); zero=0. "
+            "Privzeto: native->xml, hybrid->low."
+        ),
+    )
+    parser.add_argument(
+        "--wheel-damping",
+        default="auto",
+        help=(
+            "Damping vseh 12 kolesnih jointov: auto|xml|<stevilo>. "
+            "auto = native->XML, hybrid->0.0 (kalibrirani baseline); "
+            "xml = vedno originalna XML vrednost; npr. 0.05 = eksplicitna vrednost."
         ),
     )
     args = parser.parse_args()
@@ -3524,5 +3884,9 @@ if __name__ == "__main__":
     sim = TankSimulator(
         str(xml_path),
         physics_mode=args.physics,
+        native_kp=args.native_kp,
+        native_ki=args.native_ki,
+        friction_profile=args.friction_profile,
+        wheel_damping=args.wheel_damping,
     )
     sim.run()
